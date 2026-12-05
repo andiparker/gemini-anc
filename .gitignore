@@ -6,3 +6,6 @@ icon-*.png
 .anc-peer
 *.dSYM/
 spike/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

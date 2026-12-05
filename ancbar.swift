@@ -10,11 +10,13 @@ let modeIcon = ["on": "waveform.slash", "transparency": "ear", "off": "headphone
 let lowBattery = 20  // percent threshold for the ⚠️ warning
 
 func ancBinary() -> String {
-    // $ANC_BIN override, else the `anc` sibling next to this executable (the bundled case).
+    // $ANC_BIN override, else the `anc` sibling next to this executable (the bundled case). The real
+    // executable path, not argv[0] — argv[0] can be relative or spoofed depending on how we were launched.
     // No $PATH search: Process would resolve a bare name relative to cwd, not PATH, so return the
     // sibling path even if absent — Process then fails cleanly rather than doing a surprising cwd lookup.
     if let e = ProcessInfo.processInfo.environment["ANC_BIN"], !e.isEmpty { return e }
-    return URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("anc").path
+    let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
+    return URL(fileURLWithPath: exe).deletingLastPathComponent().appendingPathComponent("anc").path
 }
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -25,6 +27,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var busy = false
     var pending: String?      // a mode clicked while busy, run when the current op finishes
     var current: String?      // the CLI mode string, e.g. "on"
+    var lastBattery = "🔋  …"  // last confirmed levels, restored when an op yields no fresh battery lines
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -80,7 +83,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if e.contains("permission") || e.contains("privacy") { return "Bluetooth access needed (System Settings)" }
         if e.contains("bluetooth is off") { return "Bluetooth is off" }
         if e.contains("not supported") { return "Bluetooth not supported" }
-        if e.contains("timed out") || e.contains("not found") || e.contains("disconnected") || e.contains("no readable") || e.contains("connect failed") { return "Earbuds not found — take them out of the case" }
+        if e.contains("could not read") { return "Couldn't read the ANC mode — take the buds out of the case and retry" }
+        if e.contains("write failed") || e.contains("discovery failed") { return "Earbud read/write failed — try again" }
+        if e.contains("timed out") || e.contains("not found") || e.contains("disconnected") || e.contains("connect failed") { return "Earbuds not found — take them out of the case" }
         return "Unavailable"
     }
 
@@ -123,16 +128,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return "\(warn)\(name) \(pctStr)"
         }
         if !parts.isEmpty { setBattery("🔋  " + parts.joined(separator: "     ")) }
+        else { setBattery(lastBattery) }  // a mode write carries no battery lines: keep the last known, not "Switching…"
     }
 
-    // A failed op must never look like success: show the reason, do not flip the checkmark.
+    // A failed op must never look like success: show the reason and clear the checkmarks — after a
+    // failure we can't confirm which mode the buds are actually in.
     func showError(_ msg: String?) {
         item.button?.toolTip = "ANC: \(msg ?? "Unavailable")"
         setBattery("⚠︎  \(msg ?? "Unavailable")")
         setIcon("headphones", dim: true)
+        for mi in item.menu?.items ?? [] { if mi.representedObject is String { mi.state = .off } }
     }
 
     func setBattery(_ s: String) {
+        if s.hasPrefix("🔋") { lastBattery = s }  // remember confirmed levels; placeholders/errors don't overwrite
         batteryItem.attributedTitle = NSAttributedString(string: s, attributes: [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
             .foregroundColor: NSColor.labelColor])

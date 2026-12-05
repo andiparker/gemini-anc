@@ -18,9 +18,10 @@ let batSvcs: [(uuid: CBUUID, label: String)] = [
 ]
 
 let peerCache = NSHomeDirectory() + "/.anc-peer"  // cached peripheral UUID: skip the scan on later runs
-let timeout: TimeInterval = 20  // ponytail: cold start (buds waking from case) can be slow; raise if it still clips
+let timeout: TimeInterval = 25  // ponytail: cold start (buds waking from case) can be slow; leave headroom over the ~5s stale-cache fallback plus a ~13s cold scan
 let minRSSI = -70               // ponytail: proximity floor (dBm) to avoid a stranger's buds; tune per environment
 let pickWindow: TimeInterval = 1.5  // collect advertisers this long before choosing, so the nearest can win
+let statusGrace: TimeInterval = 8   // a service whose callbacks never arrive must not stall the whole status read past this
 
 // Cold-scan device selection (pure, so it's unit-testable): only a device above the proximity floor
 // qualifies — even a lone one, which may be a stranger's — and the strongest wins (your own buds are closest).
@@ -29,7 +30,7 @@ func chooseCandidate(_ cs: [(id: UUID, rssi: Int)], floor: Int) -> UUID? {
 }
 
 final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    let want: UInt8?; var c: CBCentralManager!; var dev: CBPeripheral?; var scanning = false; var cachePath = false; var done = false
+    let want: UInt8?; var c: CBCentralManager!; var dev: CBPeripheral?; var scanning = false; var cachePath = false; var done = false; var started = false; var resetSeen = false; var statusEpoch = 0
     var candidates: [UUID: (p: CBPeripheral, rssi: Int)] = [:]  // cold-scan advertisers, best RSSI per device
     var expected = 0; var received = 0; var mode: UInt8?; var bat: [CBUUID: UInt8] = [:]  // status reads
     init(want: UInt8?) { self.want = want; super.init(); c = CBCentralManager(delegate: self, queue: nil) }
@@ -40,19 +41,32 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         case .poweredOff:    die("Bluetooth is off")
         case .unauthorized:  die("Bluetooth permission denied — grant access in System Settings > Privacy & Security > Bluetooth")
         case .unsupported:   die("Bluetooth LE not supported on this Mac")
-        case .resetting, .unknown: return  // transient — wait for the next state update (the timeout guards us)
-        case .poweredOn: break
+        case .resetting:     resetSeen = true; return  // a reset drops in-flight connects/scans — restart from the next poweredOn
+        case .unknown:       return  // transient — wait for the next state update (the timeout guards us)
+        case .poweredOn:
+            // Act once — but a reset re-arms: ignoring the redelivered poweredOn would stall to the timeout.
+            let first = !started
+            guard first || resetSeen else { return }
+            resetSeen = false; started = true
+            if !first {  // post-reset: drop the state the reset killed, then start over
+                statusEpoch += 1  // disarm any status watchdog and reconnect check armed before the reset
+                dev = nil; scanning = false; cachePath = false
+                expected = 0; received = 0; mode = nil; bat = [:]; candidates = [:]
+            }
         @unknown default: return
         }
-        // Fast path: reconnect the last-known device directly, no ad-wait. Connect to an
-        // already-active bud returns near-instantly; scan is only the cold/stale fallback.
+        beginConnection()
+    }
+
+    // Fast path: reconnect the last-known device directly, no ad-wait. Connect to an
+    // already-active bud returns near-instantly; scan is only the cold/stale fallback.
+    func beginConnection() {
         if let s = try? String(contentsOfFile: peerCache, encoding: .utf8),
            let id = UUID(uuidString: s.trimmingCharacters(in: .whitespacesAndNewlines)),
            let p = c.retrievePeripherals(withIdentifiers: [id]).first {
             cachePath = true; dev = p; p.delegate = self; c.connect(p)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {  // stale cache / out of range → scan fresh
-                if self.cachePath, p.state != .connected { self.rescanOrDie("timed out reconnecting to the cached device") }
-            }
+            let epoch = statusEpoch
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.reconnectCheck(p, epoch: epoch, attempt: 1) }
         } else { scan() }
     }
     func scan() {
@@ -74,6 +88,7 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // A cached peripheral can be gone or be a different device with no Devialet audio service. Rather than
     // fail, drop it and fall back to a fresh scan — but only once (a real scan failing then does die).
     func rescanOrDie(_ msg: String) {
+        statusEpoch += 1  // invalidate any pending status watchdog for the outgoing device
         guard cachePath, !scanning else { die(msg) }
         cachePath = false
         if let d = dev { c.cancelPeripheralConnection(d) }
@@ -81,12 +96,39 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         scan()
     }
 
+    // Stale-cache fallback. A connect attempt to an absent device never fails on macOS — it just stays
+    // .connecting — so a pending connect can't be told apart from a slow-but-working one (cold buds take
+    // a few seconds). Give it one short extra window, then cancel and rescan; worst case (~5s + cold
+    // scan) stays inside the overall timeout. The epoch disarms checks armed before a device swap or a
+    // reset-restart, which would otherwise fire against the new attempt to the same peripheral object.
+    func reconnectCheck(_ p: CBPeripheral, epoch: Int, attempt: Int) {
+        guard statusEpoch == epoch, cachePath, dev === p, p.state != .connected else { return }
+        if p.state == .connecting, attempt == 1 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.reconnectCheck(p, epoch: epoch, attempt: 2) }
+            return
+        }
+        rescanOrDie("timed out reconnecting to the cached device")
+    }
+
+    // The chosen advertiser turned out to be unusable (connect failed, or no audio/ANC service on it — any
+    // Devialet device carries company id 0x0258): drop it and try the next-strongest candidate. With none
+    // left, fall back to the old path (fresh scan on the cached path, die on the scan path).
+    func tryNext(after bad: CBPeripheral, _ msg: String) {
+        statusEpoch += 1  // invalidate any pending status watchdog for the outgoing device
+        candidates[bad.identifier] = nil
+        if dev === bad { c.cancelPeripheralConnection(bad) }
+        dev = nil; expected = 0; received = 0; mode = nil; bat = [:]
+        let list = candidates.map { (id: $0.key, rssi: $0.value.rssi) }
+        guard let id = chooseCandidate(list, floor: minRSSI), let cand = candidates[id] else { return rescanOrDie(msg) }
+        dev = cand.p; cand.p.delegate = self; c.connect(cand.p)
+    }
+
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi: NSNumber) {
         // Devialet company id 0x0258 in manufacturer data; the buds don't advertise a name or service UUID.
         guard dev == nil, let m = ad[CBAdvertisementDataManufacturerDataKey] as? Data, m.count >= 2, m[0] == 0x58, m[1] == 0x02 else { return }
         let r = rssi.intValue
         guard r != 127 else { return }  // 127 = RSSI unavailable
-        candidates[p.identifier] = (p, max(candidates[p.identifier]?.rssi ?? Int.min, r))  // collect; pickNearest decides
+        candidates[p.identifier] = (p, r)  // latest sample — "nearest wins" should reflect right now, not a peak from earlier in the scan
     }
     // Remember the device only once it has proven to be a Gemini (ANC write/read succeeded), never on bare connect.
     func saveCache(_ p: CBPeripheral) {
@@ -97,7 +139,10 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
         p.discoverServices(want != nil ? [svc] : [svc] + batSvcs.map { $0.uuid })
     }
-    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { rescanOrDie("connect failed: \(error.map { "\($0)" } ?? "")") }
+    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        let msg = "connect failed: \(error.map { "\($0)" } ?? "")"
+        if cachePath { rescanOrDie(msg) } else { tryNext(after: p, msg) }  // stale cache → fresh scan; cold scan → next candidate
+    }
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard !done, p === dev else { return }  // our own teardown (post-success, or a dropped cached device), ignore
         rescanOrDie("disconnected: \(error.map { "\($0)" } ?? "")")
@@ -106,22 +151,32 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func peripheral(_ p: CBPeripheral, didDiscoverServices e: Error?) {
         if let e = e { return rescanOrDie("service discovery failed: \(e)") }
         if want != nil {  // write path: just the ANC characteristic
-            guard let s = p.services?.first(where: { $0.uuid == svc }) else { return rescanOrDie("audio service not found") }
+            guard let s = p.services?.first(where: { $0.uuid == svc }) else { return tryNext(after: p, "audio service not found") }
             return p.discoverCharacteristics([chr], for: s)
         }
         // status path: ANC mode + one battery read per present service. expected fixed up front so a
         // fast first read can't make us print before the rest arrive.
         let found = p.services ?? []
+        // A battery-only device (e.g. the case) can't answer a status — it has no ANC service; move on.
+        guard found.contains(where: { $0.uuid == svc }) else { return tryNext(after: p, "audio service not found") }
         expected = found.filter { s in s.uuid == svc || batSvcs.contains { $0.uuid == s.uuid } }.count
-        guard expected > 0 else { return rescanOrDie("no readable services found") }
         for s in found {
             if s.uuid == svc { p.discoverCharacteristics([chr], for: s) }
             else if batSvcs.contains(where: { $0.uuid == s.uuid }) { p.discoverCharacteristics([batChr], for: s) }
         }
+        // One silent service (neither an error nor any callback) must not stall the read to the timeout:
+        // after a grace period, finish with whatever has landed. Scoped to this device and this read —
+        // swapping devices bumps statusEpoch and disarms the timer.
+        statusEpoch += 1; let epoch = statusEpoch; let watcher = p
+        DispatchQueue.main.asyncAfter(deadline: .now() + statusGrace) {
+            guard self.statusEpoch == epoch, self.dev === watcher, !self.done else { return }
+            self.received = max(self.received, self.expected)
+            self.finish()
+        }
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
         if want != nil {  // write path
-            guard let ch = s.characteristics?.first else { return rescanOrDie("anc characteristic not found") }
+            guard let ch = s.characteristics?.first else { return tryNext(after: p, "anc characteristic not found") }
             return p.writeValue(Data([want!]), for: ch, type: .withResponse)
         }
         // status path: a missing/errored characteristic counts as a completed (empty) slot so one bad
@@ -146,7 +201,12 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if mode != nil, let d = dev { saveCache(d) }
         print(mode.map { $0 < 3 ? names[Int($0)] : "unknown mode \($0)" } ?? "unknown")
         for b in batSvcs { if let lvl = bat[b.uuid] { print("\(b.label.padding(toLength: 6, withPad: " ", startingAt: 0))\(lvl)%") } }
-        if let d = dev { c.cancelPeripheralConnection(d) }; exit(0)
+        if let d = dev { c.cancelPeripheralConnection(d) }
+        if mode == nil {  // a status without its mode is a failure, not a silent success; partial lines stay on stdout
+            FileHandle.standardError.write("could not read anc mode\n".data(using: .utf8)!)
+            exit(1)
+        }
+        exit(0)
     }
 }
 

@@ -25,7 +25,9 @@ trap cleanup EXIT
 
 # Background image: regenerate when its generator is newer (or it's missing).
 if [ ! -f dmg-bg.png ] || [ dmgbg.swift -nt dmg-bg.png ]; then
-    TMPBIN=$(mktemp -d); swiftc -O dmgbg.swift -o "$TMPBIN/mkbg" && "$TMPBIN/mkbg" dmg-bg.png; rm -rf "$TMPBIN"
+    # separate commands (not `a && b`): a compiler failure must abort via set -e, not fall through
+    TMPBIN=$(mktemp -d); swiftc -O dmgbg.swift -o "$TMPBIN/mkbg"
+    "$TMPBIN/mkbg" dmg-bg.png; rm -rf "$TMPBIN"
 fi
 
 # Sign nested binaries first, then the bundle, all with the hardened runtime (notarization requires it).

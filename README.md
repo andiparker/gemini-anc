@@ -119,6 +119,27 @@ or out of range, it falls back to a fresh scan.
 
 ## Changelog
 
+### v1.0.5 — 2026-12-04
+- Cached-device reconnect no longer cancels a slow-but-working connection at 3s: a pending connect
+  gets one short extra window before falling back to a fresh scan. The overall timeout rose to 25s
+  so the stale-cache fallback plus a slow cold scan still fits inside it.
+- Bluetooth state is handled exactly once per power cycle, and a Bluetooth *reset* mid-run restarts
+  the connection from scratch instead of stalling to the timeout.
+- A wrong or non-Gemini Devialet device picked during a cold scan no longer kills the run — the
+  next-strongest advertiser above the proximity floor is tried instead, in both the mode-set and
+  status paths (a battery-only device, e.g. the case, no longer answers `status`).
+- `anc status` no longer stalls to the full timeout when one service never calls back: it finishes
+  with partial results after a short grace period, scoped to the device that scheduled it. It also
+  exits non-zero (and the menu bar shows why) when the ANC mode itself can't be read, instead of
+  reporting a silent success.
+- Menu-bar error mapping now covers write/discovery failures and an unreadable mode. On any failure
+  the mode checkmarks are cleared (we can't confirm the buds' mode) and the battery line no longer
+  sticks on "Switching…" after a mode change — it restores the last confirmed levels.
+- Cold-scan device choice now ranks advertisers by their most recent signal sample instead of their
+  peak, so a device that drifted away can't keep winning "nearest".
+- The menu-bar app locates the bundled `anc` via the real executable path rather than argv[0].
+- Build scripts fail fast if the icon/background-image generators fail to compile.
+
 ### v1.0.4 — 2026-11-26
 - The proximity floor now applies to a lone device too, so a stranger's buds that
   happen to be the only ones advertising are no longer used. Keep your buds near

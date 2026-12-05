@@ -26,7 +26,9 @@ done
 
 # Icon: regenerate icon.png when its generator is newer (or it's missing), then build AppIcon.icns.
 if [ ! -f icon.png ] || [ icon.swift -nt icon.png ]; then
-    TMPBIN=$(mktemp -d); swiftc -O icon.swift -o "$TMPBIN/mkicon" && "$TMPBIN/mkicon" icon.png; rm -rf "$TMPBIN"
+    # separate commands (not `a && b`): a compiler failure must abort via set -e, not fall through to sips
+    TMPBIN=$(mktemp -d); swiftc -O icon.swift -o "$TMPBIN/mkicon"
+    "$TMPBIN/mkicon" icon.png; rm -rf "$TMPBIN"
 fi
 ICONSETDIR=$(mktemp -d); ICONSET="$ICONSETDIR/AppIcon.iconset"; mkdir -p "$ICONSET"
 for s in 16 32 128 256 512; do
