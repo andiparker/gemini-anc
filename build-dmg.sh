@@ -13,11 +13,11 @@ command -v swiftc >/dev/null || { echo "missing tool: swiftc — install the Xco
 [ -n "$SIGN_ID" ] && ! command -v codesign >/dev/null && { echo "SIGN_ID set but codesign not found"; exit 1; }
 [ -n "$NOTARY_PROFILE" ] && ! command -v xcrun >/dev/null && { echo "NOTARY_PROFILE set but xcrun not found"; exit 1; }
 
-MNT=""; TMPDMG=""; ZIP=""
+MNT=""; TMPDMG=""; ZIPDIR=""
 cleanup() {
     [ -n "$MNT" ] && [ -d "$MNT" ] && hdiutil detach "$MNT" -force -quiet 2>/dev/null || true
     [ -n "$TMPDMG" ] && rm -f "$TMPDMG"
-    [ -n "$ZIP" ] && rm -f "$ZIP"
+    [ -n "$ZIPDIR" ] && rm -rf "$ZIPDIR"
 }
 trap cleanup EXIT
 
@@ -43,24 +43,30 @@ fi
 # opens offline once dragged out of the DMG. The DMG is notarized separately below.
 if [ -n "$NOTARY_PROFILE" ]; then
     echo "Notarizing ANC.app …"
-    ZIP=$(mktemp -u).zip
+    ZIPDIR=$(mktemp -d); ZIP="$ZIPDIR/ANC.zip"   # scratch dir is race-free; .zip suffix kept because notarytool may sniff the extension
     ditto -c -k --keepParent ANC.app "$ZIP"
     xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
-    rm -f "$ZIP"; ZIP=""
+    rm -rf "$ZIPDIR"; ZIPDIR=""
     xcrun stapler staple ANC.app
-    spctl -a -vvv --type exec ANC.app   # Gatekeeper gate: must print "accepted / Notarized Developer ID"
+    # Gatekeeper gate: must print "accepted / Notarized Developer ID". A failure here means the
+    # notarization ticket didn't take — check the notarytool submit log above for the rejection reason.
+    spctl -a -vvv --type exec ANC.app || { echo "Gatekeeper gate failed for ANC.app — notarization/staple not accepted; see notarytool log above"; exit 1; }
 fi
 
 VOL="ANC"
-TMPDMG=$(mktemp -u).dmg
+TMPDMG=$(mktemp)   # unique name, no .dmg suffix needed — hdiutil takes the final name on convert (ANC.dmg)
 rm -f ANC.dmg
+
+# Image size: 4x the app's real size (KB→MB, rounded up), floored at 32m — a hardcoded 20m breaks
+# with an opaque hdiutil error once the bundle grows past it.
+APPMB=$(( ($(du -sk ANC.app | cut -f1) + 1023) / 1024 )); DMGSIZE=$(( APPMB * 4 )); [ "$DMGSIZE" -ge 32 ] || DMGSIZE=32
 
 # The Finder layout step addresses the volume by name ("disk ANC"), so it must live at /Volumes/ANC.
 # Never force-unmount a pre-existing volume of that name — it could be the user's real data — abort instead.
 if [ -e "/Volumes/$VOL" ]; then
     echo "A volume named '$VOL' is already mounted at /Volumes/$VOL. Unmount it and retry."; exit 1
 fi
-hdiutil create -volname "$VOL" -size 20m -fs HFS+ -ov -quiet "$TMPDMG"
+hdiutil create -volname "$VOL" -size ${DMGSIZE}m -fs HFS+ -ov -quiet "$TMPDMG"
 hdiutil attach "$TMPDMG" -noautoopen -quiet
 MNT="/Volumes/$VOL"
 [ -d "$MNT" ] || { echo "expected volume at $MNT not found after attach; aborting"; exit 1; }

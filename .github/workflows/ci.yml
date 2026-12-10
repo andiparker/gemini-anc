@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # build-app.sh derives the version from `git describe --tags`
+
+      - name: Build ANC.app (universal binaries — compile-regression gate)
+        run: ./build-app.sh
+
+      - name: Selftest
+        run: ANC.app/Contents/MacOS/anc selftest
