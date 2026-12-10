@@ -25,6 +25,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var loginItem: NSMenuItem!
     let bin = ancBinary()
     var busy = false
+    var running: Process?     // in-flight child op, so quitting can reap it (it holds the BLE connection)
+    var quitting = false      // set before terminate: async completions landing mid-teardown must not touch the UI
     var pending: String?      // a mode clicked while busy, run when the current op finishes
     var current: String?      // the CLI mode string, e.g. "on"
     var lastBattery = "🔋  …"  // last confirmed levels, restored when an op yields no fresh battery lines
@@ -52,13 +54,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()  // seed mode + battery from the buds
     }
 
+    func applicationWillTerminate(_ n: Notification) {
+        quitting = true
+        running?.terminate()  // a running op can hold the BLE connection for up to 25s; don't wait it out
+    }
+
     func menuWillOpen(_ menu: NSMenu) { updateLoginState(); refresh() }
 
-    // Run `anc <arg>` off the main thread; deliver (stdout, humanError) back on main. Exactly one is non-nil.
+    // Run `anc <arg>` off the main thread; deliver (stdout, humanError) back on main. On success
+    // stdout is non-nil and the error is nil; on failure stdout holds only salvageable partial
+    // output (see `salvage`), nil for a total failure.
     func anc(_ arg: String, _ done: @escaping (String?, String?) -> Void) {
         busy = true; item.button?.appearsDisabled = true
+        let p = Process(); p.executableURL = URL(fileURLWithPath: bin); p.arguments = [arg]
+        running = p  // kept so applicationWillTerminate can reap the child if the user quits mid-op
         DispatchQueue.global().async {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: self.bin); p.arguments = [arg]
             let out = Pipe(); let err = Pipe(); p.standardOutput = out; p.standardError = err
             var stdout = "", stderr = "", ok = false
             do {
@@ -69,12 +79,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 p.waitUntilExit(); ok = p.terminationStatus == 0
             } catch { stderr = "\(error)" }
             DispatchQueue.main.async {
-                self.busy = false
+                guard !self.quitting else { return }  // quit mid-op: nothing left to update, and the UI is going away
+                self.running = nil; self.busy = false
                 if ok { done(stdout.trimmingCharacters(in: .whitespacesAndNewlines), nil) }
-                else  { done(nil, self.humanError(stderr)) }
+                else  { done(self.salvage(stdout), self.humanError(stderr)) }
                 if let pm = self.pending { self.pending = nil; self.performMode(pm) }  // run a queued click
             }
         }
+    }
+
+    // `anc status` exits 1 when it couldn't read the mode, but battery lines already printed to
+    // stdout are still good data; keep them so the menu shows what did land. No battery line —
+    // e.g. a failed mode write — means nothing to salvage: the op fails whole, as before.
+    func salvage(_ stdout: String) -> String? {
+        let lines = stdout.split(separator: "\n").map(String.init)
+        return batteryLines(lines).isEmpty ? nil : stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // Map the CLI's stderr to one actionable line for the menu.
@@ -92,7 +111,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func performMode(_ mode: String) {
         setBattery("⋯  Switching…")
         anc(mode) { out, err in
-            if let out = out { self.apply(out) } else { self.showError(err) }
+            if let err = err { self.showError(err, partial: out) } else if let out = out { self.apply(out) }
         }
     }
 
@@ -104,7 +123,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func refresh() {
         guard !busy else { return }
         anc("status") { out, err in
-            if let out = out { self.apply(out) } else { self.showError(err) }
+            if let err = err { self.showError(err, partial: out) } else if let out = out { self.apply(out) }
         }
     }
 
@@ -118,24 +137,32 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let m = mi.representedObject as? String { mi.state = (m == current) ? .on : .off }
         }
         setIcon(current.flatMap { modeIcon[$0] } ?? "headphones", dim: current == nil)
-        // Battery lines like "left  34%" → "Left 34%", ⚠️ when low. Only status carries them;
-        // leave the last value after a plain mode write.
-        let parts = lines.dropFirst().filter { !$0.hasPrefix("case") }.map { l -> String in
+        // Only status carries battery lines; leave the last value after a plain mode write.
+        let parts = batteryLines(lines)
+        if !parts.isEmpty { setBattery("🔋  " + parts.joined(separator: "     ")) }
+        else { setBattery(lastBattery) }  // a mode write carries no battery lines: keep the last known, not "Switching…"
+    }
+
+    // Battery lines like "left  34%" → "Left 34%", ⚠️ when low. Everything below the mode line;
+    // the case level is dropped. Shared with `salvage` so partial output renders the same way.
+    func batteryLines(_ lines: [String]) -> [String] {
+        lines.dropFirst().filter { !$0.hasPrefix("case") }.map { l -> String in
             let t = l.split(separator: " ").filter { !$0.isEmpty }
             let name = t.first.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? ""
             let pctStr = t.count > 1 ? String(t[1]) : ""
             let warn = (Int(pctStr.filter(\.isNumber)) ?? 100) < lowBattery ? "⚠️ " : ""
             return "\(warn)\(name) \(pctStr)"
         }
-        if !parts.isEmpty { setBattery("🔋  " + parts.joined(separator: "     ")) }
-        else { setBattery(lastBattery) }  // a mode write carries no battery lines: keep the last known, not "Switching…"
     }
 
     // A failed op must never look like success: show the reason and clear the checkmarks — after a
-    // failure we can't confirm which mode the buds are actually in.
-    func showError(_ msg: String?) {
+    // failure we can't confirm which mode the buds are actually in. Salvaged partial output (status
+    // printed battery lines before failing to read the mode) still fills the battery row, but the
+    // checkmarks stay cleared: salvaged lines never carry a confirmed mode, so none may be implied.
+    func showError(_ msg: String?, partial: String? = nil) {
         item.button?.toolTip = "ANC: \(msg ?? "Unavailable")"
-        setBattery("⚠︎  \(msg ?? "Unavailable")")
+        let parts = partial.flatMap { batteryLines($0.split(separator: "\n").map(String.init)) } ?? []
+        setBattery(parts.isEmpty ? "⚠︎  \(msg ?? "Unavailable")" : "🔋  " + parts.joined(separator: "     "))
         setIcon("headphones", dim: true)
         for mi in item.menu?.items ?? [] { if mi.representedObject is String { mi.state = .off } }
     }
