@@ -119,6 +119,30 @@ or out of range, it falls back to a fresh scan.
 
 ## Changelog
 
+### v1.0.6 — 2026-12-10
+- A peripheral callback from a device that was already swapped out (stale-cache fallback, candidate
+  rotation, or a Bluetooth reset) is now ignored instead of mutating the current attempt: a late
+  connect failure can no longer orphan an in-flight connect, a late write error can no longer kill a
+  healthy retry, and the cached-device memory can no longer be set to the stale device.
+- Cold-scan advertiser samples now expire after 5s: a stranger's buds that advertised once and left
+  can no longer outrank ours advertising right now.
+- A wrong non-Gemini Devialet device that errors during service discovery now rotates to the
+  next-strongest candidate like one without the audio service, instead of killing a cold-scan run.
+- The cold-scan pick loop is epoch-scoped: a Bluetooth reset mid-scan can no longer leave a stale
+  loop racing the post-reset scan's own loop.
+- `~/.anc-peer` is now created at 0600 in one step (no window where the UUID is world-readable) and
+  a legacy cache left loose by older versions is repaired on the next save.
+- The menu bar shows salvaged battery readings when `status` fails to read the ANC mode, instead of
+  discarding the partial result; the mode checkmarks still clear because no mode can be confirmed.
+- Quitting the app now terminates an in-flight op instead of leaving it holding the BLE connection
+  until its timeout.
+- A missing or broken `anc` helper binary reports itself as such instead of a generic "Unavailable".
+- Menu-open refreshes are throttled to one per 30s (each is a full BLE reconnect); the Refresh item
+  and launch still always hit the radio.
+- Build/release hardening: race-free temp paths (the notarization zip keeps its `.zip` suffix), DMG
+  size derived from the app bundle instead of a hardcoded 20m, and the Gatekeeper gate fails with a
+  named reason. Added a minimal CI workflow (universal build + selftest).
+
 ### v1.0.5 — 2026-12-04
 - Cached-device reconnect no longer cancels a slow-but-working connection at 3s: a pending connect
   gets one short extra window before falling back to a fresh scan. The overall timeout rose to 25s
