@@ -73,7 +73,8 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func scan() {
         guard !scanning else { return }; scanning = true
         c.scanForPeripherals(withServices: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + pickWindow) { self.pickNearest() }
+        let epoch = statusEpoch  // epoch-scope the pick loop: a reset mid-scan disarms it (see pickNearest)
+        DispatchQueue.main.asyncAfter(deadline: .now() + pickWindow) { self.pickNearest(epoch: epoch) }
     }
     // Live samples only: an entry whose ad is older than sampleMaxAge belongs to a device that has
     // already left — it must not outrank the user's buds advertising right now.
@@ -82,13 +83,14 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     // Choose from the advertisers collected so far; if none qualifies yet, wait and re-check (timeout caps it).
-    func pickNearest() {
-        guard dev == nil else { return }
+    // The epoch stops a stale loop from the pre-reset scan from racing the post-reset scan's own loop.
+    func pickNearest(epoch: Int) {
+        guard dev == nil, statusEpoch == epoch else { return }
         let list = liveCandidates()
         if let id = chooseCandidate(list, floor: minRSSI), let cand = candidates[id] {
             c.stopScan(); dev = cand.p; cand.p.delegate = self; c.connect(cand.p)
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.pickNearest() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.pickNearest(epoch: epoch) }
         }
     }
 
@@ -117,9 +119,10 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         rescanOrDie("timed out reconnecting to the cached device")
     }
 
-    // The chosen advertiser turned out to be unusable (connect failed, or no audio/ANC service on it — any
-    // Devialet device carries company id 0x0258): drop it and try the next-strongest candidate. With none
-    // left, fall back to the old path (fresh scan on the cached path, die on the scan path).
+    // The chosen advertiser turned out to be unusable (connect failed, service discovery errored, or no
+    // audio/ANC service on it — any Devialet device carries company id 0x0258): drop it and try the
+    // next-strongest candidate. With none left, fall back to the old path (fresh scan on the cached path,
+    // die on the scan path).
     func tryNext(after bad: CBPeripheral, _ msg: String) {
         statusEpoch += 1  // invalidate any pending status watchdog for the outgoing device
         candidates[bad.identifier] = nil
@@ -139,9 +142,13 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     // Remember the device only once it has proven to be a Gemini (ANC write/read succeeded), never on bare connect.
     func saveCache(_ p: CBPeripheral) {
-        if (try? p.identifier.uuidString.write(toFile: peerCache, atomically: true, encoding: .utf8)) != nil {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: peerCache)
-        }
+        // Create the file already at 0600 with its contents in one step — no window where the peripheral
+        // UUID is world-readable. A torn write only yields an invalid UUID, which beginConnection
+        // rejects and falls back to a scan, so no atomic temp-file dance is needed. The chmod repairs a
+        // pre-existing legacy cache the old write-then-chmod code left world-readable; both steps are
+        // best-effort (if it fails, the file still has correct contents).
+        _ = FileManager.default.createFile(atPath: peerCache, contents: Data(p.identifier.uuidString.utf8), attributes: [.posixPermissions: 0o600])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: peerCache)
     }
     // Straggler guard: a callback whose peripheral is no longer the current device (swapped out by
     // cache fallback, tryNext, or a reset-restart) must not touch the new attempt's state.
@@ -161,7 +168,7 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices e: Error?) {
         guard !done, p === dev else { return }  // stale discovery/error must not rescan or steer the current device's discovery
-        if let e = e { return rescanOrDie("service discovery failed: \(e)") }
+        if let e = e { return tryNext(after: p, "service discovery failed: \(e)") }  // a wrong device that errors during discovery rotates like one without the service
         if want != nil {  // write path: just the ANC characteristic
             guard let s = p.services?.first(where: { $0.uuid == svc }) else { return tryNext(after: p, "audio service not found") }
             return p.discoverCharacteristics([chr], for: s)
