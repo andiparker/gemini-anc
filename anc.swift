@@ -21,6 +21,7 @@ let peerCache = NSHomeDirectory() + "/.anc-peer"  // cached peripheral UUID: ski
 let timeout: TimeInterval = 25  // ponytail: cold start (buds waking from case) can be slow; leave headroom over the ~5s stale-cache fallback plus a ~13s cold scan
 let minRSSI = -70               // ponytail: proximity floor (dBm) to avoid a stranger's buds; tune per environment
 let pickWindow: TimeInterval = 1.5  // collect advertisers this long before choosing, so the nearest can win
+let sampleMaxAge: TimeInterval = 5  // ponytail: a sample older than this is a stranger who already left, not a device advertising now — tune per environment
 let statusGrace: TimeInterval = 8   // a service whose callbacks never arrive must not stall the whole status read past this
 
 // Cold-scan device selection (pure, so it's unit-testable): only a device above the proximity floor
@@ -31,7 +32,7 @@ func chooseCandidate(_ cs: [(id: UUID, rssi: Int)], floor: Int) -> UUID? {
 
 final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let want: UInt8?; var c: CBCentralManager!; var dev: CBPeripheral?; var scanning = false; var cachePath = false; var done = false; var started = false; var resetSeen = false; var statusEpoch = 0
-    var candidates: [UUID: (p: CBPeripheral, rssi: Int)] = [:]  // cold-scan advertisers, best RSSI per device
+    var candidates: [UUID: (p: CBPeripheral, rssi: Int, at: Date)] = [:]  // cold-scan advertisers, latest sample per device
     var expected = 0; var received = 0; var mode: UInt8?; var bat: [CBUUID: UInt8] = [:]  // status reads
     init(want: UInt8?) { self.want = want; super.init(); c = CBCentralManager(delegate: self, queue: nil) }
     func die(_ s: String) -> Never { FileHandle.standardError.write((s + "\n").data(using: .utf8)!); exit(1) }
@@ -74,10 +75,16 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         c.scanForPeripherals(withServices: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + pickWindow) { self.pickNearest() }
     }
+    // Live samples only: an entry whose ad is older than sampleMaxAge belongs to a device that has
+    // already left — it must not outrank the user's buds advertising right now.
+    func liveCandidates() -> [(id: UUID, rssi: Int)] {
+        candidates.filter { Date().timeIntervalSince($0.value.at) <= sampleMaxAge }.map { (id: $0.key, rssi: $0.value.rssi) }
+    }
+
     // Choose from the advertisers collected so far; if none qualifies yet, wait and re-check (timeout caps it).
     func pickNearest() {
         guard dev == nil else { return }
-        let list = candidates.map { (id: $0.key, rssi: $0.value.rssi) }
+        let list = liveCandidates()
         if let id = chooseCandidate(list, floor: minRSSI), let cand = candidates[id] {
             c.stopScan(); dev = cand.p; cand.p.delegate = self; c.connect(cand.p)
         } else {
@@ -118,7 +125,7 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         candidates[bad.identifier] = nil
         if dev === bad { c.cancelPeripheralConnection(bad) }
         dev = nil; expected = 0; received = 0; mode = nil; bat = [:]
-        let list = candidates.map { (id: $0.key, rssi: $0.value.rssi) }
+        let list = liveCandidates()
         guard let id = chooseCandidate(list, floor: minRSSI), let cand = candidates[id] else { return rescanOrDie(msg) }
         dev = cand.p; cand.p.delegate = self; c.connect(cand.p)
     }
@@ -128,7 +135,7 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         guard dev == nil, let m = ad[CBAdvertisementDataManufacturerDataKey] as? Data, m.count >= 2, m[0] == 0x58, m[1] == 0x02 else { return }
         let r = rssi.intValue
         guard r != 127 else { return }  // 127 = RSSI unavailable
-        candidates[p.identifier] = (p, r)  // latest sample — "nearest wins" should reflect right now, not a peak from earlier in the scan
+        candidates[p.identifier] = (p, r, Date())  // stamped on arrival — "nearest wins" should reflect right now, not a peak from earlier in the scan (or a stranger who left)
     }
     // Remember the device only once it has proven to be a Gemini (ANC write/read succeeded), never on bare connect.
     func saveCache(_ p: CBPeripheral) {
@@ -136,10 +143,14 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: peerCache)
         }
     }
+    // Straggler guard: a callback whose peripheral is no longer the current device (swapped out by
+    // cache fallback, tryNext, or a reset-restart) must not touch the new attempt's state.
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+        guard !done, p === dev else { return }  // no service discovery for a device that isn't current
         p.discoverServices(want != nil ? [svc] : [svc] + batSvcs.map { $0.uuid })
     }
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        guard !done, p === dev else { return }  // a stale fail from a dropped device must not trigger tryNext against the current one
         let msg = "connect failed: \(error.map { "\($0)" } ?? "")"
         if cachePath { rescanOrDie(msg) } else { tryNext(after: p, msg) }  // stale cache → fresh scan; cold scan → next candidate
     }
@@ -149,6 +160,7 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices e: Error?) {
+        guard !done, p === dev else { return }  // stale discovery/error must not rescan or steer the current device's discovery
         if let e = e { return rescanOrDie("service discovery failed: \(e)") }
         if want != nil {  // write path: just the ANC characteristic
             guard let s = p.services?.first(where: { $0.uuid == svc }) else { return tryNext(after: p, "audio service not found") }
@@ -175,6 +187,7 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        guard !done, p === dev else { return }  // stale callback must not read/write under the current attempt
         if want != nil {  // write path
             guard let ch = s.characteristics?.first else { return tryNext(after: p, "anc characteristic not found") }
             return p.writeValue(Data([want!]), for: ch, type: .withResponse)
@@ -185,11 +198,13 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         p.readValue(for: ch)
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
+        guard !done, p === dev else { return }  // a late write-error from a stale device must not die() a healthy retry
         // .withResponse: a successful callback means the GATT write landed — that is the confirmation.
         if let e = error { die("write failed: \(e)") }
         done = true; saveCache(p); print(names[Int(want!)]); c.cancelPeripheralConnection(p); exit(0)
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
+        guard !done, p === dev else { return }  // stale reads must not corrupt mode/bat/received of the current attempt
         if error == nil, let v = ch.value?.first {  // status path only; a failed read just leaves that slot out
             if ch.uuid == chr { mode = v } else if let u = ch.service?.uuid { bat[u] = v }
         }
