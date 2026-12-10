@@ -8,6 +8,7 @@ let modes = [("Noise Cancellation", "on", "ANC on"),
              ("Off (Neutral)", "off", "off")]
 let modeIcon = ["on": "waveform.slash", "transparency": "ear", "off": "headphones"]  // current mode at a glance
 let lowBattery = 20  // percent threshold for the ⚠️ warning
+let minRefreshGap: TimeInterval = 30  // ponytail: a refresh is a full BLE reconnect (~1.5–2.5s of radio), so menu opens closer than this keep the last known state instead of hammering the radio
 
 func ancBinary() -> String {
     // $ANC_BIN override, else the `anc` sibling next to this executable (the bundled case). The real
@@ -28,6 +29,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var running: Process?     // in-flight child op, so quitting can reap it (it holds the BLE connection)
     var quitting = false      // set before terminate: async completions landing mid-teardown must not touch the UI
     var pending: String?      // a mode clicked while busy, run when the current op finishes
+    var lastStatus = Date.distantPast  // last completed status refresh; gates the menu-open refresh (never within minRefreshGap)
     var current: String?      // the CLI mode string, e.g. "on"
     var lastBattery = "🔋  …"  // last confirmed levels, restored when an op yields no fresh battery lines
 
@@ -59,12 +61,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         running?.terminate()  // a running op can hold the BLE connection for up to 25s; don't wait it out
     }
 
-    func menuWillOpen(_ menu: NSMenu) { updateLoginState(); refresh() }
+    func menuWillOpen(_ menu: NSMenu) { updateLoginState(); doRefresh() }  // throttled inside doRefresh
 
     // Run `anc <arg>` off the main thread; deliver (stdout, humanError) back on main. On success
     // stdout is non-nil and the error is nil; on failure stdout holds only salvageable partial
     // output (see `salvage`), nil for a total failure.
     func anc(_ arg: String, _ done: @escaping (String?, String?) -> Void) {
+        guard FileManager.default.isExecutableFile(atPath: bin) else {
+            // Missing/broken `anc` (or a bad $ANC_BIN): report it directly, before busy is set —
+            // running it and letting p.run()'s throw funnel through humanError's stderr heuristics
+            // would flatten this to a generic "Unavailable" indistinguishable from a BLE problem.
+            done(nil, "ANC helper binary not found — reinstall the app")
+            return
+        }
         busy = true; item.button?.appearsDisabled = true
         let p = Process(); p.executableURL = URL(fileURLWithPath: bin); p.arguments = [arg]
         running = p  // kept so applicationWillTerminate can reap the child if the user quits mid-op
@@ -120,9 +129,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if busy { pending = mode; setBattery("⋯  Switching…"); return }  // queue instead of silently dropping
         performMode(mode)
     }
-    @objc func refresh() {
+    @objc func refresh() { doRefresh(force: true) }  // explicit menu item: always hit the radio
+
+    func doRefresh(force: Bool = false) {
         guard !busy else { return }
+        if !force && Date().timeIntervalSince(lastStatus) < minRefreshGap { return }  // menu-open throttled; "Refresh" and the launch seed bypass
         anc("status") { out, err in
+            self.lastStatus = Date()  // completed op — success or failure — starts the throttle window
             if let err = err { self.showError(err, partial: out) } else if let out = out { self.apply(out) }
         }
     }
