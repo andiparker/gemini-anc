@@ -124,6 +124,23 @@ range, it falls back to a fresh scan.
 
 ## Changelog
 
+### v1.0.7 — 2026-12-10
+- Mode writes are now confirmed by reading the ANC characteristic back after the GATT write lands: a
+  matching value is a verified success, a mismatching one fails instead of reporting success, and a
+  read that errors or never answers stays a GATT-confirmed success with a stderr note (so firmware
+  that cannot read the characteristic is not broken).
+- The connect watchdog now covers cold-scan connects too: one that never completes rotates to the
+  next candidate (or fails) after ~5s instead of waiting out the full 25s timeout.
+- The cached peripheral UUID moved from `~/.anc-peer` to `~/Library/Application Support/ANC/peer`
+  (directory 0700, file 0600). A cache left at the old path is read once and then deleted, so it
+  cannot be orphaned.
+- An incomplete `status` read (a service that never answered within the grace period) now says so on
+  stderr instead of silently finishing with partial results.
+- Build no longer rewrites the tracked `icon.png`: a stale icon is regenerated into a temp dir for
+  the bundle only. CI trigger behavior is documented (no functional change).
+- Known residual: a legacy `~/.anc-peer` file holding a corrupt (unreadable) UUID is not deleted,
+  since cleanup is tied to a successful read; it is a harmless invalid-UUID dotfile.
+
 ### v1.0.6 — 2026-12-10
 - A peripheral callback from a device that was already swapped out (stale-cache fallback, candidate
   rotation, or a Bluetooth reset) is now ignored instead of mutating the current attempt: a late
