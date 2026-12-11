@@ -93,6 +93,9 @@ submits the DMG to Apple and staples the ticket. Create the profile once with
   actively connected to another device. Keep them near the Mac: the first find ignores
   weak signals so it can't pick up someone else's buds. A cold first find can take up to ~10s.
 - **"Bluetooth is off":** turn Bluetooth on.
+- **Bluetooth prompt again after replacing the app.** macOS ties the Bluetooth grant to the app's code
+  signature, not just the bundle id, so installing a differently-signed build (e.g. a local build over
+  a release install) can trigger a fresh permission prompt.
 - The menu bar shows the specific reason (Bluetooth off, access needed, earbuds not
   found) rather than a generic failure.
 
@@ -112,10 +115,12 @@ Devialet's Bluetooth company id (`0x0258`) in the manufacturer data, connects to
 the Audio service, and reads/writes the `CurrentAncConfiguration` characteristic
 (`uint8`: `0` on / `1` off / `2` transparency).
 
-After the first connect it caches the peripheral's UUID to `~/.anc-peer` and
-reconnects to it directly on later runs, skipping the scan-for-advertisement
-wait. Warm runs are ~1.5–2.5s versus ~8–13s cold. If the cached device is stale
-or out of range, it falls back to a fresh scan.
+After the first connect it caches the peripheral's UUID to
+`~/Library/Application Support/ANC/peer` and reconnects to it directly on later
+runs, skipping the scan-for-advertisement wait. A cache left at the legacy
+`~/.anc-peer` path by older versions is read once and then deleted. Warm runs
+are ~1.5–2.5s versus ~8–13s cold. If the cached device is stale or out of
+range, it falls back to a fresh scan.
 
 ## Changelog
 
@@ -205,6 +210,15 @@ or out of range, it falls back to a fresh scan.
 - Initial release: menu-bar app and CLI to switch Noise Cancellation /
   Transparency / Off and read battery over BLE. Signed with a Developer ID and
   notarized.
+
+## Security notes
+
+- `$ANC_BIN`: the menu-bar app will execute whatever path this variable points
+  to; only set it if you trust your environment.
+- The Devialet BLE protocol is unauthenticated: the `minRSSI`/candidate
+  selection is anti-confusion (picking YOUR buds), not a security boundary —
+  anything in range can speak the same GATT characteristic.
+- The cached peripheral UUID is stored at `0600`.
 
 ## Notes
 
