@@ -17,7 +17,8 @@ let batSvcs: [(uuid: CBUUID, label: String)] = [
     (CBUUID(string: "0000D803-0000-0000-6465-7669616C6574"), "case"),
 ]
 
-let peerCache = NSHomeDirectory() + "/.anc-peer"  // cached peripheral UUID: skip the scan on later runs
+let peerCache = NSHomeDirectory() + "/Library/Application Support/ANC/peer"  // cached peripheral UUID: skip the scan on later runs (dir created 0700 on demand)
+let legacyPeerCache = NSHomeDirectory() + "/.anc-peer"  // old home-dotfile cache location: deleted as soon as it is read
 let timeout: TimeInterval = 25  // ponytail: cold start (buds waking from case) can be slow; leave headroom over the ~5s stale-cache fallback plus a ~13s cold scan
 let minRSSI = -70               // ponytail: proximity floor (dBm) to avoid a stranger's buds; tune per environment
 let pickWindow: TimeInterval = 1.5  // collect advertisers this long before choosing, so the nearest can win
@@ -59,18 +60,32 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         beginConnection()
     }
 
+    // Cached UUID from a file, or nil when absent/torn/invalid.
+    func cachedPeer(_ path: String) -> UUID? {
+        guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return UUID(uuidString: s.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     // Fast path: reconnect the last-known device directly, no ad-wait. Connect to an
     // already-active bud returns near-instantly; scan is only the cold/stale fallback.
     func beginConnection() {
-        if let s = try? String(contentsOfFile: peerCache, encoding: .utf8),
-           let id = UUID(uuidString: s.trimmingCharacters(in: .whitespacesAndNewlines)),
-           let p = c.retrievePeripherals(withIdentifiers: [id]).first {
+        var id = cachedPeer(peerCache)
+        if id == nil, let legacyId = cachedPeer(legacyPeerCache) {
+            // Migration: the legacy dotfile is deleted on read — the UUID is worthless after one read,
+            // and gating deletion on the connect would orphan the file once saveCache writes the new path.
+            id = legacyId
+            try? FileManager.default.removeItem(atPath: legacyPeerCache)
+        }
+        if let id = id, let p = c.retrievePeripherals(withIdentifiers: [id]).first {
             cachePath = true; dev = p; p.delegate = self; c.connect(p)
             let epoch = statusEpoch
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.reconnectCheck(p, epoch: epoch, attempt: 1) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.connectWatchdog(p, epoch: epoch, attempt: 1) }
         } else { scan() }
     }
     func scan() {
+        // `scanning` is cleared only on a BT reset-restart, deliberately: cache→scan falls back at most
+        // once per run, so a second rescanOrDie on the scan path hits this guard and dies instead of
+        // scanning again. Don't "fix" the missing reset without that semantics in mind.
         guard !scanning else { return }; scanning = true
         c.scanForPeripherals(withServices: nil)
         let epoch = statusEpoch  // epoch-scope the pick loop: a reset mid-scan disarms it (see pickNearest)
@@ -89,6 +104,8 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let list = liveCandidates()
         if let id = chooseCandidate(list, floor: minRSSI), let cand = candidates[id] {
             c.stopScan(); dev = cand.p; cand.p.delegate = self; c.connect(cand.p)
+            let epoch = statusEpoch  // cold-path connect: a hung connect must rotate like a failed one (connectWatchdog)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.connectWatchdog(cand.p, epoch: epoch, attempt: 1) }
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.pickNearest(epoch: epoch) }
         }
@@ -105,18 +122,22 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         scan()
     }
 
-    // Stale-cache fallback. A connect attempt to an absent device never fails on macOS — it just stays
-    // .connecting — so a pending connect can't be told apart from a slow-but-working one (cold buds take
-    // a few seconds). Give it one short extra window, then cancel and rescan; worst case (~5s + cold
-    // scan) stays inside the overall timeout. The epoch disarms checks armed before a device swap or a
-    // reset-restart, which would otherwise fire against the new attempt to the same peripheral object.
-    func reconnectCheck(_ p: CBPeripheral, epoch: Int, attempt: Int) {
-        guard statusEpoch == epoch, cachePath, dev === p, p.state != .connected else { return }
+    // Connect watchdog, both origins. A connect attempt to an absent device never fails on macOS — it
+    // just stays .connecting — so a pending connect can't be told apart from a slow-but-working one
+    // (cold buds take a few seconds). Give it one short extra window, then act per path: cache → cancel
+    // and rescan (stale cache); cold scan → rotate, since a connect that never completes is a connect
+    // that failed (tryNext's fallthrough dies or rescans once when no candidate remains). Worst case
+    // (~5s + cold scan or rotation) stays inside the overall timeout. The epoch disarms checks armed
+    // before a device swap or a reset-restart, which would otherwise fire against the new attempt to
+    // the same peripheral object.
+    func connectWatchdog(_ p: CBPeripheral, epoch: Int, attempt: Int) {
+        guard statusEpoch == epoch, dev === p, p.state != .connected else { return }
         if p.state == .connecting, attempt == 1 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.reconnectCheck(p, epoch: epoch, attempt: 2) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.connectWatchdog(p, epoch: epoch, attempt: 2) }
             return
         }
-        rescanOrDie("timed out reconnecting to the cached device")
+        if cachePath { rescanOrDie("timed out reconnecting to the cached device") }
+        else { tryNext(after: p, "timed out connecting to the device") }
     }
 
     // The chosen advertiser turned out to be unusable (connect failed, service discovery errored, or no
@@ -131,6 +152,8 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let list = liveCandidates()
         guard let id = chooseCandidate(list, floor: minRSSI), let cand = candidates[id] else { return rescanOrDie(msg) }
         dev = cand.p; cand.p.delegate = self; c.connect(cand.p)
+        let epoch = statusEpoch  // the rotation's connect gets its own watchdog window
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.connectWatchdog(cand.p, epoch: epoch, attempt: 1) }
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi: NSNumber) {
@@ -142,12 +165,15 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     // Remember the device only once it has proven to be a Gemini (ANC write/read succeeded), never on bare connect.
     func saveCache(_ p: CBPeripheral) {
-        // Create the file already at 0600 with its contents in one step — no window where the peripheral
-        // UUID is world-readable. A torn write only yields an invalid UUID, which beginConnection
-        // rejects and falls back to a scan, so no atomic temp-file dance is needed. The chmod repairs a
-        // pre-existing legacy cache the old write-then-chmod code left world-readable; both steps are
-        // best-effort (if it fails, the file still has correct contents).
+        // Create the dir 0700 and the file already at 0600 with its contents in one step — no window
+        // where the peripheral UUID is world-readable. A torn write only yields an invalid UUID, which
+        // beginConnection rejects and falls back to a scan, so no atomic temp-file dance is needed. The
+        // chmods repair a pre-existing cache the old write-then-chmod code left world-readable; all
+        // steps are best-effort (if they fail, the file still has correct contents).
+        let dir = (peerCache as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         _ = FileManager.default.createFile(atPath: peerCache, contents: Data(p.identifier.uuidString.utf8), attributes: [.posixPermissions: 0o600])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: peerCache)
     }
     // Straggler guard: a callback whose peripheral is no longer the current device (swapped out by
@@ -189,6 +215,9 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         statusEpoch += 1; let epoch = statusEpoch; let watcher = p
         DispatchQueue.main.asyncAfter(deadline: .now() + statusGrace) {
             guard self.statusEpoch == epoch, self.dev === watcher, !self.done else { return }
+            if self.received < self.expected {  // slots genuinely missing — say so (matches no humanError bucket, and exit-0 runs ignore stderr anyway)
+                FileHandle.standardError.write("status: incomplete after grace period\n".data(using: .utf8)!)
+            }
             self.received = max(self.received, self.expected)
             self.finish()
         }
@@ -206,12 +235,34 @@ final class ANC: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
         guard !done, p === dev else { return }  // a late write-error from a stale device must not die() a healthy retry
-        // .withResponse: a successful callback means the GATT write landed — that is the confirmation.
+        // .withResponse: a successful callback means the GATT write landed; now confirm the buds
+        // actually switched by reading the value back (see didUpdateValueFor / readbackCheck).
         if let e = error { die("write failed: \(e)") }
+        let epoch = statusEpoch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.readbackCheck(p, epoch: epoch) }
+        p.readValue(for: ch)
+    }
+    // Read-back watchdog: a write the buds never answer for is GATT-confirmed only — some firmware may
+    // not support reading the characteristic, and a failed read-back must not break mode-setting.
+    func readbackCheck(_ p: CBPeripheral, epoch: Int) {
+        guard statusEpoch == epoch, dev === p, !done else { return }
+        confirmWrite(p, verified: false)
+    }
+    // Write-path success: remember the device, report the mode, tear down. The unverified warning goes
+    // to stderr only — the menu bar ignores stderr on exit 0, and no humanError bucket matches it.
+    func confirmWrite(_ p: CBPeripheral, verified: Bool) {
+        if !verified { FileHandle.standardError.write("write confirmed by GATT only; buds did not report back\n".data(using: .utf8)!) }
         done = true; saveCache(p); print(names[Int(want!)]); c.cancelPeripheralConnection(p); exit(0)
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
         guard !done, p === dev else { return }  // stale reads must not corrupt mode/bat/received of the current attempt
+        if want != nil, ch.uuid == chr {  // write-path read-back — never touches status accounting or finish()
+            if error == nil, let v = ch.value?.first {
+                if v == want { confirmWrite(p, verified: true) }
+                else { die("write failed: buds report mode \(v) after setting \(want!)") }  // "write failed" prefix keeps the menu-bar mapping
+            } else { confirmWrite(p, verified: false) }  // read error or empty value: GATT-confirmed only
+            return
+        }
         if error == nil, let v = ch.value?.first {  // status path only; a failed read just leaves that slot out
             if ch.uuid == chr { mode = v } else if let u = ch.service?.uuid { bat[u] = v }
         }
