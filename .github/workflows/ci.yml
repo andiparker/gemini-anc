@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  # Trigger review: push fires ONLY on master, so same-repo PR branch pushes never
+  # trigger it — there is no push+pull_request double-build on feature branches.
+  # The only overlap is pull_request (pre-merge code) vs the post-merge push to
+  # master (different commit — legitimate, not duplication). pull_request is left
+  # unfiltered on purpose: filtering it to master would silently skip CI for PRs
+  # targeting other long-lived branches.
   push:
     branches: [master]
   pull_request:

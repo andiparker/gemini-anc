@@ -24,19 +24,27 @@ for b in anc ancbar; do
     rm "$MACOS/$b.arm64" "$MACOS/$b.x86_64"
 done
 
-# Icon: regenerate icon.png when its generator is newer (or it's missing), then build AppIcon.icns.
+# Icon: if icon.png is missing or its generator is newer, render a fresh icon into a temp dir
+# and build from that — a build never rewrites the tracked icon.png. (If it's stale relative
+# to icon.swift, that's a repo-hygiene fix for a human commit, not the build's job.)
 if [ ! -f icon.png ] || [ icon.swift -nt icon.png ]; then
-    # separate commands (not `a && b`): a compiler failure must abort via set -e, not fall through to sips
-    TMPBIN=$(mktemp -d); swiftc -O icon.swift -o "$TMPBIN/mkicon"
-    "$TMPBIN/mkicon" icon.png; rm -rf "$TMPBIN"
+    # separate commands (not `a && b`): a compiler failure must abort via set -e, not fall through
+    TMPBIN=$(mktemp -d)
+    swiftc -O icon.swift -o "$TMPBIN/mkicon"
+    "$TMPBIN/mkicon" "$TMPBIN/icon.png"
+    ICON_SRC="$TMPBIN/icon.png"
+else
+    TMPBIN=
+    ICON_SRC=icon.png
 fi
 ICONSETDIR=$(mktemp -d); ICONSET="$ICONSETDIR/AppIcon.iconset"; mkdir -p "$ICONSET"
 for s in 16 32 128 256 512; do
-    sips -z $s $s        icon.png --out "$ICONSET/icon_${s}x${s}.png"    >/dev/null
-    sips -z $((s*2)) $((s*2)) icon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+    sips -z $s $s        "$ICON_SRC" --out "$ICONSET/icon_${s}x${s}.png"    >/dev/null
+    sips -z $((s*2)) $((s*2)) "$ICON_SRC" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSETDIR"
+if [ -n "$TMPBIN" ]; then rm -rf "$TMPBIN"; fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
